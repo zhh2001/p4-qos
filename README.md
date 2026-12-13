@@ -1,6 +1,6 @@
 # IPv4 QoS with P4Runtime
 
-This project is a basic IPv4 QoS reference implementation for P4_16, v1model, BMv2 `simple_switch_grpc`, P4Runtime, and Mininet. The P4 data plane classifies traffic, applies a class-indexed packet meter, marks DSCP by meter color, drops RED excess packets, and performs normal IPv4 forwarding.
+This lab runs a P4_16 v1model program on BMv2 `simple_switch_grpc`. [P4Net](https://github.com/zhh2001/p4net) creates the network and an external Go controller programs the switch through P4Runtime. The P4 data plane classifies IPv4 packets, meters each class, marks DSCP by meter color, drops RED packets, and forwards the remaining traffic.
 
 ## Topology
 
@@ -25,7 +25,7 @@ Switch ports, addresses, and MAC addresses are fixed:
 | `h2` | 2 | `02:00:00:00:02:01` | `02:00:00:00:02:fe` |
 | `h3` | 3 | `02:00:00:00:03:01` | `02:00:00:00:03:fe` |
 
-Each host has a static default route through its synthetic gateway and a permanent neighbor entry. The switch installs `/24` routes for all three host networks and rewrites both Ethernet addresses. ARP is not handled in P4.
+Each host runs in its own Linux network namespace with a static default route and a permanent neighbor entry for its gateway. IPv4 forwarding is disabled inside each host so traffic to unused addresses does not trigger additional forwarding attempts. The controller installs `/24` routes for all three host networks. The switch rewrites both Ethernet addresses. ARP is not handled in P4.
 
 ## Classification and marking
 
@@ -79,19 +79,27 @@ IPv4 options and fragmentation are unsupported. Packets with MF set or a nonzero
 
 The Go controller uses [`p4runtime-go-controller`](https://github.com/zhh2001/p4runtime-go-controller) for arbitration, pipeline installation, table programming, and meter access. It becomes primary for device ID 1, installs the pipeline, three routes, three classifier entries, the NORMAL default action, and three meter configurations. It then reads back and compares the P4Info, BMv2 device configuration, route entries, classifier entries and default, and every meter entry.
 
-`--verify-only` performs the same readback without writing. `make run` invokes both programming and verification before opening the Mininet CLI.
+`lab/qos_topology.py` starts P4Net in [external controller mode](https://zhh2001.github.io/p4net/cli/#using-an-external-controller). BMv2 starts with `--no-p4`. The Go controller installs the pipeline built by Make, then checks the switch state. The lab runs the controller again with `--verify-only` for an independent readback before opening the P4Net shell.
 
 ## Prerequisites
 
-- Linux with root privileges for Mininet and raw packet sockets
+- Linux 5.4 or newer with root privileges for network namespaces and raw packet sockets
 - `p4c-bm2-ss` with P4_16 and v1model support
 - BMv2 `simple_switch_grpc`
-- Mininet
 - Go 1.25 or newer
-- Python 3 with Scapy
-- `iproute2` and `ethtool`
+- Python 3.10 or newer with `venv` and `pip`
+- `iproute2`, `procps`, `iputils-ping`, and `ethtool`
 
-P4Runtime TCP port 50051 and BMv2 Thrift port 9090 must be free. The build does not install or modify the system toolchain.
+Install P4Net and Scapy in the project environment from the repository root.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+Make uses the absolute path to `.venv/bin/python` for both local and privileged commands. To use another environment, set `PYTHON` to its Python executable's absolute path.
+
+The lab uses namespaces `h1`, `h2`, `h3`, interfaces `h1-eth0` through `h3-eth0` and `s1-eth1` through `s1-eth3`, P4Runtime at `127.0.0.1:50051`, and Thrift on port 9090. Reserve these resources for one lab or integration test run at a time.
 
 ## Build, run, and test
 
@@ -105,19 +113,34 @@ This writes the P4Info, BMv2 JSON, and controller binary under the ignored `buil
 make run
 ```
 
-The command starts BMv2, programs and verifies it through P4Runtime, and opens an interactive Mininet prompt. Exiting the prompt tears down the owned switch, hosts, interfaces, processes, and temporary runtime directory.
+At the `p4net>` prompt, inspect the switch, check the default route, and send a ping.
+
+```text
+switches
+h1 cmd ip route show default
+h1 ping h3
+exit
+```
+
+`exit` or Ctrl+D stops BMv2 and removes the lab's namespaces, links, and temporary logs. To use different service ports after `make build`, run the lab directly.
+
+```sh
+sudo .venv/bin/python -B lab/qos_topology.py --grpc-port 50052 --thrift-port 9091
+```
 
 ```sh
 make test
 ```
 
-The complete suite builds the P4 and Go programs, runs Go tests and `go vet`, checks generated P4Info and BMv2 structure, compiles the Python sources, and runs packet-level Mininet tests. Unique payload tokens verify classification, DSCP and ECN, GREEN/YELLOW/RED accounting, no duplication, forwarding fields, checksums, refill, independent meter state, invalid-packet drops, and cleanup. The integration portion uses `sudo` through the configured `SUDO` make variable.
+`make test` runs both test targets. `make test-unit` builds the P4 and Go programs, runs Go tests and `go vet`, checks generated P4Info and BMv2 structure, and compiles the Python sources.
+
+`make test-integration` starts the same P4Net topology as `make run`. The tests send raw frames from the host namespaces and capture outgoing traffic on all three switch ports. Unique payload tokens track classification, DSCP and ECN, GREEN/YELLOW/RED counts, duplicate packets, forwarding fields, checksums, meter refill, class independence, and invalid-packet drops. The suite also checks interface configuration, port conflicts, and cleanup after normal and failed controller runs. Both `make run` and `make test-integration` use `sudo` through the `SUDO` make variable.
 
 ```sh
 make clean
 ```
 
-This removes only project build outputs and local Python cache files.
+This removes `build/` and Python caches under `lab/` and `tests/`. It leaves the virtual environment intact.
 
 ## Limitations
 

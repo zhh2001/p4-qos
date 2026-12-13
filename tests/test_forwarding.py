@@ -1,5 +1,7 @@
+import json
 import os
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -7,24 +9,18 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from scapy.all import ICMP, Ether, IP, IPOption, Raw, TCP, UDP
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "mininet"))
+sys.path.insert(0, str(ROOT / "lab"))
 
-from qos_topology import (  # noqa: E402
-    DEFAULT_THRIFT_PORT,
-    HOSTS,
-    QosNetwork,
-)
+from qos_topology import HOSTS, program, qos_network  # noqa: E402
 
 
-CONTROLLER = ROOT / "build" / "qos-controller"
-P4INFO = ROOT / "build" / "qos.p4info.txtpb"
-DEVICE_CONFIG = ROOT / "build" / "qos.json"
 PACKET_OUTGOING = 4
 ETH_P_ALL = 0x0003
 ETHERNET_HEADER_LENGTH = 14
@@ -148,28 +144,17 @@ def open_captures():
 def send_frames(host, interface, frames):
     if not frames:
         raise ValueError("at least one frame is required")
-    sender = host.popen(
-        [sys.executable, "-c", SEND_FRAMES, interface]
-        + [frame.hex() for frame in frames],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    command = [sys.executable, "-B", "-c", SEND_FRAMES, interface]
+    command.extend(frame.hex() for frame in frames)
     try:
-        stdout, stderr = sender.communicate(timeout=3)
+        result = host.exec(command, timeout=3, capture_output=True, check=False)
     except subprocess.TimeoutExpired as error:
-        sender.terminate()
-        try:
-            sender.communicate(timeout=1)
-        except subprocess.TimeoutExpired:
-            sender.kill()
-            sender.communicate()
         raise AssertionError(f"raw sender on {host.name} timed out") from error
-    if sender.returncode != 0:
-        detail = stderr.decode().strip() or stdout.decode().strip()
+    if result.returncode:
+        detail = (result.stderr or result.stdout).decode(errors="replace").strip()
         raise AssertionError(
             f"raw sender on {host.name} exited with status "
-            f"{sender.returncode}: {detail}"
+            f"{result.returncode}: {detail}"
         )
 
 
@@ -181,7 +166,7 @@ def capture_batches(lab, batches, tokens):
     observed = {port: [] for port in captures}
     try:
         for source, frames in batches:
-            send_frames(lab.net.get(source), f"{source}-eth0", frames)
+            send_frames(lab.host(source), f"{source}-eth0", frames)
         deadline = time.monotonic() + CAPTURE_SECONDS
         while True:
             remaining = deadline - time.monotonic()
@@ -246,13 +231,13 @@ def data_observations_by_token(observed, tokens):
     return by_token
 
 
-def lab_cleanup_errors(lab, node_pids):
+def assert_lab_clean(switch, pid, log_dir):
     errors = []
-    if lab.switch.process.poll() is None:
-        errors.append(f"owned process {lab.switch.process.pid} is still running")
-    for pid in node_pids:
-        if Path(f"/proc/{pid}").exists():
-            errors.append(f"Mininet process {pid} remains")
+    if switch.is_running() or Path(f"/proc/{pid}").exists():
+        errors.append(f"BMv2 process {pid} remains")
+    for name in HOSTS:
+        if (Path("/run/netns") / name).exists():
+            errors.append(f"network namespace {name} remains")
     for interface in (
         "h1-eth0",
         "h2-eth0",
@@ -267,45 +252,44 @@ def lab_cleanup_errors(lab, node_pids):
             pass
         else:
             errors.append(f"interface {interface} still exists")
-    if lab.runtime_path.exists():
-        errors.append(f"runtime path {lab.runtime_path} remains")
+    if log_dir.exists():
+        errors.append(f"runtime path {log_dir} remains")
     for host, port in (
-        ("127.0.0.1", 50051),
-        ("0.0.0.0", DEFAULT_THRIFT_PORT),
+        ("127.0.0.1", switch.grpc_port),
+        ("0.0.0.0", switch.thrift_port),
     ):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             try:
                 probe.bind((host, port))
             except OSError as error:
                 errors.append(f"TCP port {host}:{port} was not released: {error}")
-    return errors
+    if errors:
+        raise AssertionError("; ".join(errors))
 
 
-def assert_lab_clean(test, lab, node_pids):
-    errors = lab_cleanup_errors(lab, node_pids)
-    test.assertFalse(errors, "; ".join(errors))
+@contextmanager
+def checked_network():
+    # Run the checks after P4Net has stopped, including on controller failure.
+    with ExitStack() as checks, qos_network() as lab:
+        switch = lab.switch("s1").bmv2
+        checks.callback(assert_lab_clean, switch, switch.pid, lab.log_dir)
+        yield lab
 
 
-@unittest.skipUnless(os.geteuid() == 0, "Mininet integration tests require root")
+def host_output(host, *command):
+    result = host.exec(command, capture_output=True, timeout=5)
+    return result.stdout.decode().strip()
+
+
+@unittest.skipUnless(os.geteuid() == 0, "P4Net integration tests require root")
 class ForwardingIntegrationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.lab = QosNetwork()
-        cls.lab.__enter__()
-        try:
-            cls.lab.program(CONTROLLER, P4INFO, DEVICE_CONFIG)
-            cls.lab.program(CONTROLLER, P4INFO, DEVICE_CONFIG, verify_only=True)
-        except Exception:
-            cls.lab.close()
-            raise
-
-    @classmethod
-    def tearDownClass(cls):
-        node_pids = [node.pid for node in cls.lab.net.hosts + cls.lab.net.switches]
-        cls.lab.close()
-        errors = lab_cleanup_errors(cls.lab, node_pids)
-        if errors:
-            raise AssertionError("; ".join(errors))
+        stack = ExitStack()
+        cls.addClassCleanup(stack.close)
+        cls.lab = stack.enter_context(checked_network())
+        program(cls.lab)
+        program(cls.lab, verify_only=True)
 
     def assert_forwarded(
         self,
@@ -583,34 +567,72 @@ class ForwardingIntegrationTest(unittest.TestCase):
         )
 
     def test_topology_configuration(self):
-        port_map = {
-            port: self.lab.switch.intfs[port].name
-            for port in self.lab.switch.intfs
-            if port != 0
-        }
-        self.assertEqual(port_map, {1: "s1-eth1", 2: "s1-eth2", 3: "s1-eth3"})
+        switch = self.lab.switch("s1").bmv2
+        self.assertTrue(self.lab.external_controller)
+        self.assertEqual(switch.device_id, 1)
+        self.assertEqual(switch.grpc_address, "127.0.0.1:50051")
+        self.assertEqual(switch.thrift_port, 9090)
+        argv = Path(f"/proc/{switch.pid}/cmdline").read_bytes().decode().split("\0")
+        self.assertIn("--no-p4", argv)
+        bindings = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-i"]
+        self.assertCountEqual(bindings, ["1@s1-eth1", "2@s1-eth2", "3@s1-eth3"])
 
         for name, config in HOSTS.items():
-            host = self.lab.net.get(name)
-            interface = f"{name}-eth0"
-            self.assertEqual(host.IP(), config["ip"].split("/", 1)[0])
-            self.assertEqual(host.MAC(), config["mac"])
+            with self.subTest(host=name):
+                host = self.lab.host(name)
+                interface = f"{name}-eth0"
+                switch_interface = f"s1-eth{config['port']}"
+                address = host_output(host, "ip", "-j", "addr", "show", "dev", interface)
+                (link,) = json.loads(address)
+                self.assertEqual(link["address"], config["mac"])
+                self.assertEqual(
+                    [f"{a['local']}/{a['prefixlen']}" for a in link["addr_info"]],
+                    [config["ip"]],
+                )
+                mac_path = Path("/sys/class/net") / switch_interface / "address"
+                self.assertEqual(mac_path.read_text().strip(), config["gateway_mac"])
+                self.assertEqual(
+                    host_output(host, "sysctl", "-n", "net.ipv4.ip_forward"), "0"
+                )
+                self.assertEqual(
+                    host_output(host, "ip", "route", "show", "default"),
+                    f"default via {config['gateway_ip']} dev {interface}",
+                )
+                self.assertEqual(
+                    host_output(
+                        host, "ip", "neigh", "show", config["gateway_ip"], "dev", interface
+                    ),
+                    f"{config['gateway_ip']} lladdr {config['gateway_mac']} PERMANENT",
+                )
 
-            route, stderr, returncode = host.pexec("ip", "route", "show", "default")
-            self.assertEqual(returncode, 0, stderr)
-            self.assertEqual(
-                route.strip(),
-                f"default via {config['gateway_ip']} dev {interface}",
-            )
-
-            neighbor, stderr, returncode = host.pexec(
-                "ip", "neigh", "show", config["gateway_ip"], "dev", interface
-            )
-            self.assertEqual(returncode, 0, stderr)
-            self.assertEqual(
-                neighbor.strip(),
-                f"{config['gateway_ip']} lladdr {config['gateway_mac']} PERMANENT",
-            )
+    def test_interface_settings(self):
+        features = (
+            "rx-checksumming",
+            "tx-checksumming",
+            "scatter-gather",
+            "tcp-segmentation-offload",
+            "generic-segmentation-offload",
+            "generic-receive-offload",
+            "large-receive-offload",
+        )
+        for name, config in HOSTS.items():
+            host = self.lab.host(name)
+            for interface in (f"{name}-eth0", f"s1-eth{config['port']}"):
+                with self.subTest(interface=interface):
+                    key = f"net.ipv6.conf.{interface}.disable_ipv6"
+                    if interface in host.interfaces:
+                        disabled = host_output(host, "sysctl", "-n", key)
+                        settings = host_output(host, "ethtool", "-k", interface)
+                    else:
+                        disabled = subprocess.check_output(
+                            ["sysctl", "-n", key], text=True, timeout=5
+                        ).strip()
+                        settings = subprocess.check_output(
+                            ["ethtool", "-k", interface], text=True, timeout=5
+                        )
+                    self.assertEqual(disabled, "1")
+                    for feature in features:
+                        self.assertRegex(settings, rf"(?m)^{feature}: off\b")
 
     def test_high_tcp_preserves_every_ecn_value(self):
         for ecn in range(4):
@@ -1107,29 +1129,43 @@ class ForwardingIntegrationTest(unittest.TestCase):
             token,
             "IPv4 route miss",
         )
-        self.lab.program(CONTROLLER, P4INFO, DEVICE_CONFIG, verify_only=True)
+        program(self.lab, verify_only=True)
 
 
-@unittest.skipUnless(os.geteuid() == 0, "Mininet integration tests require root")
+@unittest.skipUnless(os.geteuid() == 0, "P4Net integration tests require root")
 class LifecycleIntegrationTest(unittest.TestCase):
     def test_normal_cleanup(self):
-        lab = QosNetwork()
-        with lab:
-            lab.program(CONTROLLER, P4INFO, DEVICE_CONFIG)
-            node_pids = [node.pid for node in lab.net.hosts + lab.net.switches]
-        assert_lab_clean(self, lab, node_pids)
+        with checked_network() as lab:
+            program(lab)
 
     def test_controller_failure_cleanup(self):
-        lab = QosNetwork()
         with tempfile.TemporaryDirectory(prefix="p4-qos-invalid-") as directory:
             invalid_config = Path(directory) / "invalid.json"
             invalid_config.write_bytes(b"not a BMv2 pipeline")
             with self.assertRaisesRegex(RuntimeError, "controller exited"):
-                with lab:
-                    node_pids = [node.pid for node in lab.net.hosts + lab.net.switches]
-                    lab.program(CONTROLLER, P4INFO, invalid_config)
-        assert_lab_clean(self, lab, node_pids)
+                with checked_network() as lab:
+                    program(lab, device_config=invalid_config)
+
+    def test_busy_grpc_port(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            with self.assertRaisesRegex(RuntimeError, f"cannot bind 127.0.0.1:{port}"):
+                with qos_network(grpc_port=port):
+                    self.fail("started with an occupied gRPC port")
+            self.assertTrue(listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
 
 
 if __name__ == "__main__":
-    unittest.main()
+    # Let unittest unwind the active test when P4Net redelivers SIGTERM.
+    def interrupt(signum, _frame):
+        raise KeyboardInterrupt(signum)
+
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGINT, interrupt)
+    try:
+        unittest.main()
+    except KeyboardInterrupt as error:
+        ForwardingIntegrationTest.doClassCleanups()
+        raise SystemExit(128 + error.args[0]) from None

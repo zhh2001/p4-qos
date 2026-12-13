@@ -1,5 +1,5 @@
 P4C ?= p4c-bm2-ss
-PYTHON ?= python3
+PYTHON ?= $(CURDIR)/.venv/bin/python
 GO ?= go
 SUDO ?= sudo
 
@@ -29,27 +29,24 @@ test: test-unit test-integration
 test-unit: build
 	$(GO) test ./...
 	$(GO) vet ./...
-	$(PYTHON) -m unittest discover -s tests -p 'test_structure.py' -v
-	$(PYTHON) -m py_compile mininet/qos_topology.py tests/test_structure.py \
+	"$(PYTHON)" -m unittest discover -s tests -p 'test_structure.py' -v
+	"$(PYTHON)" -m py_compile lab/qos_topology.py tests/test_structure.py \
 		tests/test_forwarding.py
 
 test-integration: build
-	$(SUDO) env PYTHONDONTWRITEBYTECODE=1 $(PYTHON) \
-		-m unittest discover -s tests \
-		-p 'test_forwarding.py' -v
+	$(SUDO) "$(PYTHON)" -B tests/test_forwarding.py -v
 
 run: build
-	$(SUDO) env PYTHONDONTWRITEBYTECODE=1 $(PYTHON) \
-		mininet/qos_topology.py \
+	$(SUDO) "$(PYTHON)" -B lab/qos_topology.py \
 		--controller $(CONTROLLER) --p4info $(P4INFO) \
 		--device-config $(P4_JSON)
 
 clean:
 	$(RM) -r -- build
-	find . -path './.git' -prune -o -type d \
+	find lab tests -type d \
 		\( -name '__pycache__' -o -name '.pytest_cache' \
 		-o -name '.mypy_cache' -o -name '.ruff_cache' \) \
 		-prune -exec $(RM) -r -- {} +
-	find . -path './.git' -prune -o -type f \
+	find lab tests -type f \
 		\( -name '*.pyc' -o -name '*.pyo' \) \
 		-exec $(RM) -- {} +
