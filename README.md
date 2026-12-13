@@ -65,7 +65,9 @@ All three meter entries are configured through P4Runtime with these test-friendl
 | Peak information rate | 10 packets/s |
 | Peak burst | 4 packets |
 
-The full-bucket refill calculation is `max(2 / 5, 4 / 10) = 0.4 seconds`; tests add a 0.1-second scheduling margin. An eight-packet burst is checked token by token and produces the expected BMv2 policy result of two GREEN, two YELLOW, and four RED packets. Repeated bursts, refill back to GREEN on the same switch, and meter independence in both directions are automated tests.
+The tests allow `max(2 / 5, 4 / 10) = 0.4 seconds` for both buckets to refill, plus a 0.1-second margin. BMv2 credits tokens at 100 ms intervals for the peak rate and 200 ms intervals for the committed rate. A burst that spans a refill can use an extra token even when both buckets were full at the start.
+
+The sender uses P4Net's switch launch timestamp to estimate the midpoint between successive 100 ms ticks. It waits after binding the raw socket, then sends all eight packets together. If it wakes more than 25 ms late, it waits for another midpoint before sending any frames. Each burst is sent once. The color test requires exactly two GREEN, two YELLOW, and four RED packets and reports the wake-up delay and send duration on a mismatch. Separate tests check refill and independence between classes.
 
 This is policing, not shaping. The meter classifies packets by rate, after which the policy forwards, remarks, or drops them. It never delays excess packets for later release.
 
@@ -132,7 +134,7 @@ sudo .venv/bin/python -B lab/qos_topology.py --grpc-port 50052 --thrift-port 909
 make test
 ```
 
-`make test` runs both test targets. `make test-unit` builds the P4 and Go programs, runs Go tests and `go vet`, checks generated P4Info and BMv2 structure, and compiles the Python sources.
+`make test` runs both test targets. `make test-unit` builds the P4 and Go programs, runs Go tests and `go vet`, checks the generated pipeline and burst timing, and compiles the Python sources.
 
 `make test-integration` starts the same P4Net topology as `make run`. The tests send raw frames from the host namespaces and capture outgoing traffic on all three switch ports. Unique payload tokens track classification, DSCP and ECN, GREEN/YELLOW/RED counts, duplicate packets, forwarding fields, checksums, meter refill, class independence, and invalid-packet drops. The suite also checks interface configuration, port conflicts, and cleanup after normal and failed controller runs. Both `make run` and `make test-integration` use `sudo` through the `SUDO` make variable.
 

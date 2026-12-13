@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import select
 import signal
@@ -38,19 +39,9 @@ METER_REFILL_SECONDS = (
     + 0.1
 )
 METER_BURST_PACKETS = 8
-
-SEND_FRAMES = """
-import socket
-import sys
-
-frames = [bytes.fromhex(value) for value in sys.argv[2:]]
-with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as sender:
-    sender.bind((sys.argv[1], 0))
-    for frame in frames:
-        written = sender.send(frame)
-        if written != len(frame):
-            raise SystemExit(f"sent {written} of {len(frame)} bytes")
-"""
+# Both bucket refill schedules fall on this grid (100 ms at 5 and 10 pps).
+METER_INTERVAL_NS = 1_000_000_000 // math.lcm(METER_CIR, METER_PIR)
+SEND_FRAMES = ROOT / "tests" / "send_frames.py"
 
 
 def checksum(data):
@@ -141,10 +132,13 @@ def open_captures():
     return captures
 
 
-def send_frames(host, interface, frames):
+def send_frames(host, interface, frames, meter_origin_ns):
     if not frames:
         raise ValueError("at least one frame is required")
-    command = [sys.executable, "-B", "-c", SEND_FRAMES, interface]
+    command = [sys.executable, "-B", str(SEND_FRAMES)]
+    if meter_origin_ns is not None:
+        command.extend(["--meter-window", str(meter_origin_ns), str(METER_INTERVAL_NS)])
+    command.append(interface)
     command.extend(frame.hex() for frame in frames)
     try:
         result = host.exec(command, timeout=3, capture_output=True, check=False)
@@ -156,17 +150,23 @@ def send_frames(host, interface, frames):
             f"raw sender on {host.name} exited with status "
             f"{result.returncode}: {detail}"
         )
+    return result.stdout.decode().strip()
 
 
-def capture_batches(lab, batches, tokens):
+def capture_batches(lab, batches, tokens, *, meter_origin_ns=None):
     tokens = tuple(tokens)
     if not tokens:
         raise ValueError("at least one token is required")
     captures = open_captures()
     observed = {port: [] for port in captures}
+    timings = []
     try:
         for source, frames in batches:
-            send_frames(lab.host(source), f"{source}-eth0", frames)
+            timing = send_frames(
+                lab.host(source), f"{source}-eth0", frames, meter_origin_ns
+            )
+            if timing:
+                timings.append(f"{source} {timing}")
         deadline = time.monotonic() + CAPTURE_SECONDS
         while True:
             remaining = deadline - time.monotonic()
@@ -194,11 +194,12 @@ def capture_batches(lab, batches, tokens):
     finally:
         for capture in captures.values():
             capture.close()
-    return observed
+    return observed, ", ".join(timings)
 
 
 def capture_token(lab, source, frame, token):
-    return capture_batches(lab, ((source, (frame,)),), (token,))
+    observed, _ = capture_batches(lab, ((source, (frame,)),), (token,))
+    return observed
 
 
 def observations_text(observed):
@@ -288,6 +289,10 @@ class ForwardingIntegrationTest(unittest.TestCase):
         stack = ExitStack()
         cls.addClassCleanup(stack.close)
         cls.lab = stack.enter_context(checked_network())
+        # P4Net records wall time just before launching BMv2. Convert once
+        # so the senders schedule against the same monotonic clock throughout.
+        boot_ns = cls.lab.boot_timestamps["s1"] * 1000
+        cls.meter_origin_ns = time.monotonic_ns() - (time.time_ns() - boot_ns)
         program(cls.lab)
         program(cls.lab, verify_only=True)
 
@@ -549,22 +554,24 @@ class ForwardingIntegrationTest(unittest.TestCase):
             sequence_base,
             METER_BURST_PACKETS,
         )
-        observed = capture_batches(
+        observed, timing = capture_batches(
             self.lab,
             ((source, frames),),
             sent,
+            meter_origin_ns=self.meter_origin_ns,
         )
         if qos_class == "HIGH":
             green_dscp, yellow_dscp = 46, 10
         else:
             green_dscp, yellow_dscp = 0, 8
-        return self.assert_meter_accounting(
+        colors = self.assert_meter_accounting(
             qos_class,
             sent,
             observed,
             green_dscp,
             yellow_dscp,
         )
+        return colors, timing
 
     def test_topology_configuration(self):
         switch = self.lab.switch("s1").bmv2
@@ -988,7 +995,7 @@ class ForwardingIntegrationTest(unittest.TestCase):
         for run in range(3):
             with self.subTest(qos_class="HIGH", run=run):
                 time.sleep(METER_REFILL_SECONDS)
-                colors = self.run_meter_burst(
+                colors, timing = self.run_meter_burst(
                     "HIGH",
                     f"high-stability-{run}",
                     100 + run * METER_BURST_PACKETS,
@@ -996,15 +1003,15 @@ class ForwardingIntegrationTest(unittest.TestCase):
                 self.assertEqual(
                     {color: len(tokens) for color, tokens in colors.items()},
                     expected_counts,
-                    f"HIGH run {run} color distribution changed",
+                    f"HIGH run {run} color distribution changed, {timing}",
                 )
 
         time.sleep(METER_REFILL_SECONDS)
-        colors = self.run_meter_burst("NORMAL", "normal-colors", 200)
+        colors, timing = self.run_meter_burst("NORMAL", "normal-colors", 200)
         self.assertEqual(
             {color: len(tokens) for color, tokens in colors.items()},
             expected_counts,
-            "NORMAL color distribution changed",
+            f"NORMAL color distribution changed, {timing}",
         )
 
     def test_meter_independent_class_state(self):
@@ -1017,13 +1024,14 @@ class ForwardingIntegrationTest(unittest.TestCase):
         )
         normal_token = b"qos-meter-independent-normal"
         normal_source, normal_packet = meter_packet("NORMAL", normal_token, 320)
-        observed = capture_batches(
+        observed, timing = capture_batches(
             self.lab,
             (
                 (high_source, high_frames),
                 (normal_source, (bytes(normal_packet),)),
             ),
             (*high_sent, normal_token),
+            meter_origin_ns=self.meter_origin_ns,
         )
         high_colors = self.assert_meter_accounting(
             "HIGH",
@@ -1032,7 +1040,9 @@ class ForwardingIntegrationTest(unittest.TestCase):
             46,
             10,
         )
-        self.assertTrue(high_colors["RED"], "HIGH burst did not exhaust its meter")
+        self.assertTrue(
+            high_colors["RED"], f"HIGH burst did not exhaust its meter, {timing}"
+        )
         normal_colors = self.assert_meter_accounting(
             "NORMAL",
             {normal_token: normal_packet},
@@ -1055,13 +1065,14 @@ class ForwardingIntegrationTest(unittest.TestCase):
         )
         high_token = b"qos-meter-independent-high"
         high_source, high_packet = meter_packet("HIGH", high_token, 350)
-        observed = capture_batches(
+        observed, timing = capture_batches(
             self.lab,
             (
                 (normal_source, normal_frames),
                 (high_source, (bytes(high_packet),)),
             ),
             (*normal_sent, high_token),
+            meter_origin_ns=self.meter_origin_ns,
         )
         normal_colors = self.assert_meter_accounting(
             "NORMAL",
@@ -1070,7 +1081,9 @@ class ForwardingIntegrationTest(unittest.TestCase):
             0,
             8,
         )
-        self.assertTrue(normal_colors["RED"], "NORMAL burst did not exhaust its meter")
+        self.assertTrue(
+            normal_colors["RED"], f"NORMAL burst did not exhaust its meter, {timing}"
+        )
         high_colors = self.assert_meter_accounting(
             "HIGH",
             {high_token: high_packet},
@@ -1086,9 +1099,11 @@ class ForwardingIntegrationTest(unittest.TestCase):
 
     def test_meter_refill_restores_green(self):
         time.sleep(METER_REFILL_SECONDS)
-        colors = self.run_meter_burst("HIGH", "refill-burst", 400)
-        self.assertTrue(colors["YELLOW"], "refill burst produced no YELLOW packets")
-        self.assertTrue(colors["RED"], "refill burst produced no RED packets")
+        colors, timing = self.run_meter_burst("HIGH", "refill-burst", 400)
+        self.assertTrue(
+            colors["YELLOW"], f"refill burst produced no YELLOW packets, {timing}"
+        )
+        self.assertTrue(colors["RED"], f"refill burst produced no RED packets, {timing}")
 
         time.sleep(METER_REFILL_SECONDS)
         token = b"qos-meter-refill-green"

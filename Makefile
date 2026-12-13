@@ -30,8 +30,8 @@ test-unit: build
 	$(GO) test ./...
 	$(GO) vet ./...
 	"$(PYTHON)" -m unittest discover -s tests -p 'test_structure.py' -v
-	"$(PYTHON)" -m py_compile lab/qos_topology.py tests/test_structure.py \
-		tests/test_forwarding.py
+	"$(PYTHON)" -m unittest discover -s tests -p 'test_meter_timing.py' -v
+	"$(PYTHON)" -m py_compile lab/qos_topology.py tests/*.py
 
 test-integration: build
 	$(SUDO) "$(PYTHON)" -B tests/test_forwarding.py -v
